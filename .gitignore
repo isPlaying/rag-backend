@@ -18,6 +18,23 @@ env/
 .mypy_cache/
 .ruff_cache/
 .pycache_local/
+.ipynb_checkpoints/
+
+# Local vector DB / runtime data
+chroma_db/
+chroma_db*/
+*.sqlite3
+data/
+
+# Local logs and temp files
+*.log
+*.tmp
+*.swp
+*.swo
+
+# Local model/cache directories
+.cache/
+huggingface/
 
 # Build / distribution
 build/

@@ -1,144 +1,130 @@
-# LangChain + RAG + Qwen 最小 Demo
+# LangChain + Chroma + PDF RAG (Streaming API)
 
-## 1. 创建虚拟环境（推荐）
+这是一个可直接联调前端的 RAG 后端：
+- `POST /api/ingest`：解析 PDF 并写入 Chroma
+- `POST /api/chat`：普通问答
+- `POST /api/chat/stream`：SSE 流式问答（`text/event-stream`）
+
+核心实现见 [app.py](/Users/user/Desktop/rag-be/app.py)。
+
+## 1. 安装与启动
 
 ```bash
+cd /Users/user/Desktop/rag-be
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-## 2. 安装依赖
-
-```bash
 pip install -r requirements.txt
-```
-
-## 3. 配置环境变量
-
-```bash
 cp .env.example .env
-# 编辑 .env，填入你的 OPENAI_API_KEY
-```
-
-> 本示例按 OpenAI 兼容接口调用 Qwen（DashScope 兼容端点）
-
-## 4. 运行
-
-### 4.1 命令行模式（CLI）
-
-```bash
-python main.py
-```
-
-输入问题测试，例如：
-- `RAG 的最小链路包括哪些步骤？`
-- `LangChain 一般如何组织 RAG 流程？`
-
-### 4.2 API 模式（给前端调用）
-
-```bash
 uvicorn app:app --host 0.0.0.0 --port 9000 --reload
 ```
 
-接口：
-- `GET /health`
-- `POST /api/chat`
-- `POST /api/chat/stream`（SSE 流式）
+健康检查：
 
-请求体示例：
-
-```json
-{
-  "question": "RAG 的最小链路包括哪些步骤？"
-}
+```bash
+curl http://127.0.0.1:9000/health
 ```
 
-返回示例：
+## 2. 环境变量说明
 
-```json
-{
-  "answer": "......",
-  "sources": ["片段1...", "片段2..."]
-}
+`.env` 示例见 [.env.example](/Users/user/Desktop/rag-be/.env.example)。
+
+- `LLM_*`：负责生成回答（Qwen / DeepSeek / 其他 OpenAI 兼容）
+- `EMBEDDING_*`：负责向量化
+- `EMBEDDING_MODEL` 留空：自动使用本地免费 embedding（`LOCAL_EMBEDDING_MODEL`）
+- `CHROMA_DIR`：向量库存储目录
+- `AUTO_INGEST_ON_STARTUP=true`：启动时自动扫描 `data/` 并入库
+
+## 3. 导入 PDF
+
+把 PDF 放在 `data/`（支持递归子目录），然后调用：
+
+```bash
+curl -X POST http://127.0.0.1:9000/api/ingest \
+  -H "Content-Type: application/json" \
+  -d '{"paths":["data"]}'
 ```
 
-前端 `fetch` 示例：
+也可以不传路径（默认扫描 `data/` 和 `data/pdfs/`）：
 
-```js
-const res = await fetch("http://127.0.0.1:9000/api/chat", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ question: "什么是RAG？" }),
-});
-const data = await res.json();
-console.log(data);
+```bash
+curl -X POST http://127.0.0.1:9000/api/ingest \
+  -H "Content-Type: application/json" \
+  -d '{}'
 ```
 
-前端流式示例（`/api/chat/stream`）：
+## 4. 问答接口
 
-```js
+普通问答：
+
+```bash
+curl -X POST http://127.0.0.1:9000/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question":"这个 PDF 的主要内容是什么？","top_k":8}'
+```
+
+流式问答：
+
+```bash
+curl -N -X POST http://127.0.0.1:9000/api/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question":"请总结第 4 章","top_k":8}'
+```
+
+说明：
+- `top_k` 默认是 `8`，不传也可用
+- 前端字段名是 `top_k`，不是 `topK`
+
+## 5. 前端流式调用（React/Fetch）
+
+`/api/chat/stream` 是 `POST + SSE`，建议使用 `fetch + ReadableStream`：
+
+```ts
 const res = await fetch("http://127.0.0.1:9000/api/chat/stream", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ question: "什么是RAG？" }),
+  body: JSON.stringify({ question: "总结文档", top_k: 8 }),
 });
 
-const reader = res.body.getReader();
+const reader = res.body!.getReader();
 const decoder = new TextDecoder("utf-8");
 let buffer = "";
-let fullText = "";
 
 while (true) {
   const { value, done } = await reader.read();
   if (done) break;
 
   buffer += decoder.decode(value, { stream: true });
-  const events = buffer.split("\n\n");
+  const events = buffer.split(/\r?\n\r?\n/);
   buffer = events.pop() || "";
 
   for (const event of events) {
-    if (!event.startsWith("data: ")) continue;
-    const payload = event.slice(6).trim();
-
-    if (payload === "[DONE]") {
-      console.log("done", fullText);
-      continue;
-    }
-
+    const line = event.split(/\r?\n/).find((l) => l.startsWith("data: "));
+    if (!line) continue;
+    const payload = line.slice(6).trim();
+    if (!payload || payload === "[DONE]") continue;
     const data = JSON.parse(payload);
-    if (data.type === "token") {
-      fullText += data.content;
-      // 这里把 fullText 渲染到页面
-    } else if (data.type === "sources") {
-      console.log("sources", data.sources);
-    } else if (data.type === "error") {
-      console.error(data.message);
-    }
+    // data.type: token | sources | error
   }
 }
 ```
 
-## 5. 业界主流实践
+## 6. 什么时候要重建向量库
 
-- 开发：`venv`/`uv` 做依赖隔离
-- 协作：锁定依赖版本（requirements 或 lockfile）
-- 生产：Docker 容器化部署
+只需重启（无需清库）：
+- 只改 `top_k`
+- 只改 prompt、流式返回、检索后处理逻辑
 
-## 6. Docker 部署
+需要重建（清空旧库或切换 `CHROMA_DIR`）：
+- 改了 embedding 模型
+- 从云端 embedding 切到本地 embedding（或反过来）
+- 改了切片参数并希望新规则真正生效到历史数据
 
-### 6.1 构建镜像
+常见错误：
+- `Collection expecting embedding with dimension ...`：旧库维度与新 embedding 不一致，换新 `CHROMA_DIR` 后重新 ingest。
+
+## 7. Docker（可选）
 
 ```bash
 docker build -t rag-be:latest .
-```
-
-### 6.2 启动容器
-
-```bash
 docker run --rm -p 9000:9000 --env-file .env rag-be:latest
 ```
-
-启动后访问：
-- `http://127.0.0.1:9000/health`
-- `http://127.0.0.1:9000/api/chat`
-- `http://127.0.0.1:9000/api/chat/stream`

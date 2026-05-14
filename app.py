@@ -1,24 +1,27 @@
-import os
 import json
+import os
+from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
+from openai import BadRequestError
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from langchain.chains import RetrievalQA
-from langchain_community.document_loaders import TextLoader
-from langchain_community.vectorstores import FAISS
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_chroma import Chroma
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.vectorstores import VectorStoreRetriever
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 class ChatRequest(BaseModel):
     question: str
+    top_k: int = Field(default=8, ge=1, le=20)
 
 
 class ChatResponse(BaseModel):
@@ -26,53 +29,17 @@ class ChatResponse(BaseModel):
     sources: list[str]
 
 
-def build_rag_components() -> tuple[RetrievalQA, ChatOpenAI, VectorStoreRetriever]:
-    load_dotenv()
-
-    api_key = os.getenv("OPENAI_API_KEY")
-    base_url = os.getenv("OPENAI_BASE_URL")
-    model = os.getenv("QWEN_MODEL", "qwen-plus")
-    embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-v3")
-
-    if not api_key:
-        raise ValueError("缺少 OPENAI_API_KEY，请先配置 .env")
-
-    loader = TextLoader("data/knowledge.txt", encoding="utf-8")
-    docs = loader.load()
-
-    splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50)
-    chunks = splitter.split_documents(docs)
-
-    embeddings = OpenAIEmbeddings(
-        model=embedding_model,
-        api_key=api_key,
-        base_url=base_url,
-        check_embedding_ctx_length=False,
-        chunk_size=10,
-    )
-
-    vectorstore = FAISS.from_documents(chunks, embeddings)
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
-
-    llm = ChatOpenAI(
-        model=model,
-        api_key=api_key,
-        base_url=base_url,
-        temperature=0,
-    )
-
-    qa_chain = RetrievalQA.from_chain_type(
-        llm=llm,
-        chain_type="stuff",
-        retriever=retriever,
-        return_source_documents=True,
-    )
-    return qa_chain, llm, retriever
+class IngestRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
 
 
-app = FastAPI(title="LangChain RAG API", version="0.1.0")
+class IngestResponse(BaseModel):
+    inserted_chunks: int
+    files: list[str]
 
-# Demo 阶段直接放开，方便本地前端调用。生产环境请改成白名单域名。
+
+app = FastAPI(title="LangChain RAG API", version="0.2.0")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -81,22 +48,274 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-qa_chain: Optional[RetrievalQA] = None
 chat_llm: Optional[ChatOpenAI] = None
-rag_retriever: Optional[VectorStoreRetriever] = None
+embeddings_model: Optional[Any] = None
+vectorstore: Optional[Chroma] = None
 startup_error: Optional[str] = None
+
+
+def load_settings() -> dict[str, str]:
+    load_dotenv()
+
+    llm_api_key = os.getenv("LLM_API_KEY", os.getenv("OPENAI_API_KEY", ""))
+    llm_base_url = os.getenv("LLM_BASE_URL", os.getenv("OPENAI_BASE_URL", ""))
+    llm_model = os.getenv("LLM_MODEL", os.getenv("QWEN_MODEL", "qwen-plus"))
+
+    embedding_api_key = os.getenv("EMBEDDING_API_KEY", llm_api_key)
+    embedding_base_url = os.getenv("EMBEDDING_BASE_URL", llm_base_url)
+    embedding_model = os.getenv("EMBEDDING_MODEL", "").strip()
+    local_embedding_model = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
+    use_local_embedding = not embedding_model
+    chroma_dir = os.getenv("CHROMA_DIR", "./chroma_db")
+
+    if not llm_api_key:
+        raise ValueError("缺少 LLM_API_KEY（或 OPENAI_API_KEY）")
+    if not use_local_embedding and not embedding_api_key:
+        raise ValueError("缺少 EMBEDDING_API_KEY（或 OPENAI_API_KEY）")
+
+    return {
+        "llm_api_key": llm_api_key,
+        "llm_base_url": llm_base_url,
+        "llm_model": llm_model,
+        "embedding_api_key": embedding_api_key,
+        "embedding_base_url": embedding_base_url,
+        "embedding_model": embedding_model,
+        "local_embedding_model": local_embedding_model,
+        "use_local_embedding": str(use_local_embedding).lower(),
+        "chroma_dir": chroma_dir,
+    }
+
+
+def build_core_components() -> tuple[ChatOpenAI, Any, Chroma]:
+    settings = load_settings()
+
+    llm = ChatOpenAI(
+        model=settings["llm_model"],
+        api_key=settings["llm_api_key"],
+        base_url=settings["llm_base_url"],
+        temperature=0,
+    )
+
+    use_local_embedding = settings["use_local_embedding"] == "true"
+    if use_local_embedding:
+        embeddings = HuggingFaceEmbeddings(
+            model_name=settings["local_embedding_model"],
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True},
+        )
+    else:
+        embeddings = OpenAIEmbeddings(
+            model=settings["embedding_model"],
+            api_key=settings["embedding_api_key"],
+            base_url=settings["embedding_base_url"],
+            check_embedding_ctx_length=False,
+            chunk_size=10,
+            request_timeout=60,
+            max_retries=2,
+        )
+
+    store = Chroma(
+        collection_name="rag_docs",
+        embedding_function=embeddings,
+        persist_directory=settings["chroma_dir"],
+    )
+
+    return llm, embeddings, store
+
+
+def ensure_ready() -> None:
+    global chat_llm, embeddings_model, vectorstore, startup_error
+    if chat_llm is not None and embeddings_model is not None and vectorstore is not None:
+        return
+
+    try:
+        chat_llm, embeddings_model, vectorstore = build_core_components()
+        startup_error = None
+    except Exception as exc:  # noqa: BLE001
+        startup_error = str(exc)
+        raise HTTPException(
+            status_code=503,
+            detail=f"RAG 初始化失败，请检查 LLM/Embedding 的 Base URL、API Key、网络连通性。原始错误: {exc}",
+        ) from exc
+
+
+def create_retriever(top_k: int) -> VectorStoreRetriever:
+    if vectorstore is None:
+        raise HTTPException(status_code=500, detail="向量库未初始化")
+    return vectorstore.as_retriever(search_kwargs={"k": top_k})
+
+
+def normalize_paths(input_paths: list[str]) -> list[Path]:
+    if not input_paths:
+        candidates = [Path("data/pdfs"), Path("data")]
+        seen: set[Path] = set()
+        resolved_default: list[Path] = []
+        for base in candidates:
+            if base.exists():
+                for path in sorted(base.rglob("*.pdf")):
+                    real = path.resolve()
+                    if real in seen:
+                        continue
+                    seen.add(real)
+                    resolved_default.append(path)
+        return resolved_default
+
+    resolved: list[Path] = []
+    for raw in input_paths:
+        path = Path(raw)
+        if path.is_dir():
+            resolved.extend(sorted(path.rglob("*.pdf")))
+        else:
+            resolved.append(path)
+    return resolved
+
+
+def build_sources(docs: list[Any]) -> list[str]:
+    out: list[str] = []
+    for doc in docs:
+        meta = getattr(doc, "metadata", {}) or {}
+        page = meta.get("page")
+        source = meta.get("source") or "unknown"
+        snippet = doc.page_content[:120].replace("\n", " ")
+        if page is not None:
+            out.append(f"{source}#page={page}: {snippet}")
+        else:
+            out.append(f"{source}: {snippet}")
+    return out
+
+
+def _alpha_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    alpha = sum(1 for ch in text if ch.isalpha())
+    return alpha / max(len(text), 1)
+
+
+def _digit_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    digits = sum(1 for ch in text if ch.isdigit())
+    return digits / max(len(text), 1)
+
+
+def is_noise_chunk(text: str) -> bool:
+    normalized = " ".join(text.split())
+    lower = normalized.lower()
+
+    if len(normalized) < 120:
+        return True
+    if _alpha_ratio(normalized) < 0.35:
+        return True
+    if _digit_ratio(normalized) > 0.35:
+        return True
+    noise_keywords = [
+        "table of contents",
+        "appendix",
+        "glossary",
+        "copyright",
+        "all rights reserved",
+    ]
+    if any(k in lower for k in noise_keywords) and len(normalized) < 300:
+        return True
+    return False
+
+
+def pick_relevant_docs(question: str, top_k: int) -> list[Any]:
+    if vectorstore is None:
+        raise HTTPException(status_code=500, detail="向量库未初始化")
+
+    fetch_k = max(top_k * 4, 16)
+    docs: list[Any] = []
+    try:
+        pairs = vectorstore.similarity_search_with_relevance_scores(question, k=fetch_k)
+        filtered = [(doc, score) for doc, score in pairs if not is_noise_chunk(doc.page_content)]
+        filtered.sort(key=lambda x: x[1], reverse=True)
+        docs = [doc for doc, _ in filtered[:top_k]]
+    except Exception:
+        docs = []
+
+    if not docs:
+        retriever = create_retriever(fetch_k)
+        fallback_docs = retriever.invoke(question)
+        docs = [doc for doc in fallback_docs if not is_noise_chunk(doc.page_content)][:top_k]
+
+    return docs
+
+
+def ingest_paths(paths: list[Path]) -> IngestResponse:
+    if vectorstore is None:
+        raise HTTPException(status_code=500, detail="向量库未初始化")
+    if not paths:
+        raise HTTPException(status_code=400, detail="未找到可导入的 PDF 文件")
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=120)
+    all_chunks = []
+    ok_files: list[str] = []
+
+    for path in paths:
+        if path.suffix.lower() != ".pdf":
+            continue
+        if not path.exists():
+            continue
+
+        loader = PyPDFLoader(str(path))
+        docs = loader.load()
+        chunks = splitter.split_documents(docs)
+        chunks = [chunk for chunk in chunks if not is_noise_chunk(chunk.page_content)]
+
+        for idx, chunk in enumerate(chunks):
+            chunk.metadata["source"] = str(path)
+            chunk.metadata["chunk_id"] = idx
+
+        all_chunks.extend(chunks)
+        ok_files.append(str(path))
+
+    if not all_chunks:
+        raise HTTPException(status_code=400, detail="PDF 文件解析后没有可写入的文本")
+
+    batch_size = 20
+    total = len(all_chunks)
+    print(f"[ingest] start embedding/write total_chunks={total}, files={len(ok_files)}")
+
+    try:
+        for i in range(0, total, batch_size):
+            batch = all_chunks[i : i + batch_size]
+            vectorstore.add_documents(batch)
+            print(
+                f"[ingest] progress chunks={min(i + batch_size, total)}/{total}"
+            )
+    except BadRequestError as exc:
+        message = str(exc)
+        if "Arrearage" in message:
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    "Embedding 调用被拒绝：账号状态异常（Arrearage/欠费）。"
+                    "请先在对应模型平台恢复账户状态后重试。"
+                ),
+            ) from exc
+        raise HTTPException(status_code=400, detail=f"Embedding 请求失败: {message}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"写入向量库失败: {exc}") from exc
+    print("[ingest] done")
+    return IngestResponse(inserted_chunks=len(all_chunks), files=ok_files)
 
 
 @app.on_event("startup")
 def startup_event() -> None:
-    global qa_chain, chat_llm, rag_retriever, startup_error
+    global startup_error
     try:
-        qa_chain, chat_llm, rag_retriever = build_rag_components()
-        startup_error = None
-    except Exception as exc:  # noqa: BLE001
-        # 保持服务可启动，便于排障；真实请求时再返回具体错误
-        qa_chain, chat_llm, rag_retriever = None, None, None
-        startup_error = str(exc)
+        ensure_ready()
+        auto_ingest = os.getenv("AUTO_INGEST_ON_STARTUP", "false").lower() == "true"
+        if auto_ingest:
+            default_paths = normalize_paths([])
+            if default_paths:
+                try:
+                    ingest_paths(default_paths)
+                except Exception as exc:  # noqa: BLE001
+                    startup_error = f"自动入库失败: {exc}"
+    except HTTPException as exc:
+        startup_error = str(exc.detail)
 
 
 @app.get("/health")
@@ -106,59 +325,75 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def ensure_ready() -> None:
-    global qa_chain, chat_llm, rag_retriever, startup_error
-    if qa_chain is not None and chat_llm is not None and rag_retriever is not None:
-        return
-    try:
-        qa_chain, chat_llm, rag_retriever = build_rag_components()
-        startup_error = None
-    except Exception as exc:  # noqa: BLE001
-        startup_error = str(exc)
-        raise HTTPException(
-            status_code=503,
-            detail=f"RAG 初始化失败，请检查 OPENAI_BASE_URL/API Key/网络连通性。原始错误: {exc}",
-        ) from exc
+@app.post("/api/ingest", response_model=IngestResponse)
+def ingest(payload: IngestRequest) -> IngestResponse:
+    ensure_ready()
+    return ingest_paths(normalize_paths(payload.paths))
 
 
 @app.post("/api/chat", response_model=ChatResponse)
 def chat(payload: ChatRequest) -> ChatResponse:
-    global qa_chain
+    ensure_ready()
+    if chat_llm is None:
+        raise HTTPException(status_code=500, detail="模型未初始化")
 
     question = payload.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="question 不能为空")
 
-    ensure_ready()
-    if qa_chain is None:
-        raise HTTPException(status_code=500, detail="服务未初始化完成")
+    docs = pick_relevant_docs(question, payload.top_k)
+    if not docs:
+        return ChatResponse(answer="未检索到有效上下文，请换一个更具体的问题，或补充更高质量文档。", sources=[])
+    context = "\n\n".join(doc.page_content for doc in docs)
+
+    messages = [
+        SystemMessage(
+            content=(
+                "你是一个RAG问答助手。请只基于给定上下文回答；"
+                "如果上下文不足，请明确说不知道，不要编造。"
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"问题：{question}\n\n"
+                f"上下文：\n{context}\n\n"
+                "请给出简洁、准确的中文回答。"
+            )
+        ),
+    ]
 
     try:
-        result: dict[str, Any] = qa_chain.invoke({"query": question})
+        resp = chat_llm.invoke(messages)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"推理失败: {exc}") from exc
 
-    answer = str(result.get("result", ""))
-    source_docs = result.get("source_documents", [])
-    sources = [doc.page_content[:200].replace("\n", " ") for doc in source_docs]
-
-    return ChatResponse(answer=answer, sources=sources)
+    answer = resp.content if isinstance(resp.content, str) else str(resp.content)
+    return ChatResponse(answer=answer, sources=build_sources(docs))
 
 
 @app.post("/api/chat/stream")
 def chat_stream(payload: ChatRequest) -> StreamingResponse:
-    global chat_llm, rag_retriever
+    ensure_ready()
+    if chat_llm is None:
+        raise HTTPException(status_code=500, detail="模型未初始化")
 
     question = payload.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="question 不能为空")
-    ensure_ready()
-    if chat_llm is None or rag_retriever is None:
-        raise HTTPException(status_code=500, detail="服务未初始化完成")
 
-    docs = rag_retriever.invoke(question)
+    docs = pick_relevant_docs(question, payload.top_k)
+    if not docs:
+        def empty_stream():
+            yield f"data: {json.dumps({'type': 'token', 'content': '未检索到有效上下文，请换一个更具体的问题，或补充更高质量文档。'}, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            empty_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        )
     context = "\n\n".join(doc.page_content for doc in docs)
-    sources = [doc.page_content[:200].replace("\n", " ") for doc in docs]
+    sources = build_sources(docs)
 
     messages = [
         SystemMessage(
@@ -202,12 +437,9 @@ def chat_stream(payload: ChatRequest) -> StreamingResponse:
                 full_text += token
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
 
-            # 某些兼容实现可能流式阶段不返回可见文本，这里做一次非流式兜底
             if not full_text.strip():
                 fallback_msg = chat_llm.invoke(messages)
-                fallback_text = ""
-                if isinstance(getattr(fallback_msg, "content", ""), str):
-                    fallback_text = fallback_msg.content
+                fallback_text = fallback_msg.content if isinstance(fallback_msg.content, str) else ""
                 if fallback_text.strip():
                     yield f"data: {json.dumps({'type': 'token', 'content': fallback_text}, ensure_ascii=False)}\n\n"
 
