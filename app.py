@@ -1,5 +1,7 @@
 import json
 import os
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -54,60 +56,79 @@ vectorstore: Optional[Chroma] = None
 startup_error: Optional[str] = None
 
 
-def load_settings() -> dict[str, str]:
+@dataclass(frozen=True)
+class Settings:
+    llm_api_key: str
+    llm_base_url: str
+    llm_model: str
+    embedding_api_key: str
+    embedding_base_url: str
+    embedding_model: str
+    local_embedding_model: str
+    use_local_embedding: bool
+    chroma_dir: str
+
+
+@lru_cache(maxsize=1)
+def load_settings() -> Settings:
     load_dotenv()
 
-    llm_api_key = os.getenv("LLM_API_KEY", os.getenv("OPENAI_API_KEY", ""))
-    llm_base_url = os.getenv("LLM_BASE_URL", os.getenv("OPENAI_BASE_URL", ""))
-    llm_model = os.getenv("LLM_MODEL", os.getenv("QWEN_MODEL", "qwen-plus"))
+    llm_api_key = os.getenv("LLM_API_KEY", "").strip()
+    llm_base_url = os.getenv("LLM_BASE_URL", "").strip()
+    llm_model = os.getenv("LLM_MODEL", "qwen-plus").strip()
 
-    embedding_api_key = os.getenv("EMBEDDING_API_KEY", llm_api_key)
-    embedding_base_url = os.getenv("EMBEDDING_BASE_URL", llm_base_url)
+    embedding_api_key = os.getenv("EMBEDDING_API_KEY", llm_api_key).strip()
+    embedding_base_url = os.getenv("EMBEDDING_BASE_URL", llm_base_url).strip()
     embedding_model = os.getenv("EMBEDDING_MODEL", "").strip()
-    local_embedding_model = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
+    local_embedding_model = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5").strip()
     use_local_embedding = not embedding_model
-    chroma_dir = os.getenv("CHROMA_DIR", "./chroma_db")
+    chroma_dir = os.getenv("CHROMA_DIR", "./chroma_db").strip()
 
     if not llm_api_key:
-        raise ValueError("缺少 LLM_API_KEY（或 OPENAI_API_KEY）")
+        raise ValueError("缺少 LLM_API_KEY")
+    if not llm_base_url:
+        raise ValueError("缺少 LLM_BASE_URL")
     if not use_local_embedding and not embedding_api_key:
-        raise ValueError("缺少 EMBEDDING_API_KEY（或 OPENAI_API_KEY）")
+        raise ValueError("缺少 EMBEDDING_API_KEY")
+    if not use_local_embedding and not embedding_base_url:
+        raise ValueError("缺少 EMBEDDING_BASE_URL")
+    if use_local_embedding and not local_embedding_model:
+        raise ValueError("缺少 LOCAL_EMBEDDING_MODEL（本地 embedding 模型名）")
 
-    return {
-        "llm_api_key": llm_api_key,
-        "llm_base_url": llm_base_url,
-        "llm_model": llm_model,
-        "embedding_api_key": embedding_api_key,
-        "embedding_base_url": embedding_base_url,
-        "embedding_model": embedding_model,
-        "local_embedding_model": local_embedding_model,
-        "use_local_embedding": str(use_local_embedding).lower(),
-        "chroma_dir": chroma_dir,
-    }
+    return Settings(
+        llm_api_key=llm_api_key,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
+        embedding_api_key=embedding_api_key,
+        embedding_base_url=embedding_base_url,
+        embedding_model=embedding_model,
+        local_embedding_model=local_embedding_model,
+        use_local_embedding=use_local_embedding,
+        chroma_dir=chroma_dir,
+    )
 
 
 def build_core_components() -> tuple[ChatOpenAI, Any, Chroma]:
     settings = load_settings()
 
     llm = ChatOpenAI(
-        model=settings["llm_model"],
-        api_key=settings["llm_api_key"],
-        base_url=settings["llm_base_url"],
+        model=settings.llm_model,
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url,
         temperature=0,
     )
 
-    use_local_embedding = settings["use_local_embedding"] == "true"
-    if use_local_embedding:
+    if settings.use_local_embedding:
         embeddings = HuggingFaceEmbeddings(
-            model_name=settings["local_embedding_model"],
+            model_name=settings.local_embedding_model,
             model_kwargs={"device": "cpu"},
             encode_kwargs={"normalize_embeddings": True},
         )
     else:
         embeddings = OpenAIEmbeddings(
-            model=settings["embedding_model"],
-            api_key=settings["embedding_api_key"],
-            base_url=settings["embedding_base_url"],
+            model=settings.embedding_model,
+            api_key=settings.embedding_api_key,
+            base_url=settings.embedding_base_url,
             check_embedding_ctx_length=False,
             chunk_size=10,
             request_timeout=60,
@@ -117,7 +138,7 @@ def build_core_components() -> tuple[ChatOpenAI, Any, Chroma]:
     store = Chroma(
         collection_name="rag_docs",
         embedding_function=embeddings,
-        persist_directory=settings["chroma_dir"],
+        persist_directory=settings.chroma_dir,
     )
 
     return llm, embeddings, store
